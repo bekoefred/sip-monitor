@@ -1,10 +1,11 @@
 const EventEmitter = require('events');
 const dgram = require('dgram');
 const dns = require('dns').promises;
+const net = require('net');
 
 /**
- * Real SIP Monitor using SIP OPTIONS ping
- * Monitors SIP trunk availability and latency
+ * Enhanced SIP Monitor with FreeSWITCH ESL Integration
+ * Monitors SIP trunk availability, latency, and active calls
  */
 class SipMonitor extends EventEmitter {
     constructor(trunks, options = {}) {
@@ -15,6 +16,7 @@ class SipMonitor extends EventEmitter {
         this.timeout = options.timeout || 3000; // Default 3 second timeout
         this.userAgent = options.userAgent || 'SIP-Dashboard-Monitor/1.0';
         this.monitoringIntervals = new Map();
+        this.eslConnections = new Map(); // Store ESL connections
     }
 
     async start() {
@@ -36,6 +38,14 @@ class SipMonitor extends EventEmitter {
             clearInterval(intervalId);
         }
         this.monitoringIntervals.clear();
+
+        // Close all ESL connections
+        for (const [trunkId, connection] of this.eslConnections) {
+            if (connection.socket) {
+                connection.socket.end();
+            }
+        }
+        this.eslConnections.clear();
     }
 
     startMonitoringTrunk(trunk) {
@@ -64,12 +74,14 @@ class SipMonitor extends EventEmitter {
                         type: 'status',
                         value: 'Down',
                         latency: 'N/A',
+                        calls: 0,
                         error: 'DNS resolution failed'
                     });
                     return;
                 }
             }
 
+            // Check basic connectivity with SIP OPTIONS
             const startTime = Date.now();
             const result = await this.sendOptionsRequest(targetIp, trunk.port);
             const latency = Date.now() - startTime;
@@ -81,17 +93,40 @@ class SipMonitor extends EventEmitter {
                     status = 'Lag';
                 }
 
+                // Get call metrics and gateway status if FreeSWITCH ESL is configured
+                let calls = 0;
+                let gatewayStatus = null;
+
+                if (trunk.eslPort && trunk.eslPassword) {
+                    // Get active calls
+                    calls = await this.getActiveCalls(trunk, targetIp);
+
+                    // Check gateway registration status for external providers
+                    if (trunk.gatewayName) {
+                        gatewayStatus = await this.getGatewayStatus(trunk, targetIp);
+
+                        // Override status based on gateway registration
+                        if (gatewayStatus && gatewayStatus.state !== 'REGED') {
+                            status = 'Down';
+                            console.log(`Gateway ${trunk.gatewayName} is ${gatewayStatus.state}, marking as Down`);
+                        }
+                    }
+                }
+
                 this.emitUpdate(trunk.id, {
                     type: 'status',
                     value: status,
                     latency: `${latency}ms`,
-                    responseCode: result.code
+                    calls: calls,
+                    responseCode: result.code,
+                    gatewayState: gatewayStatus ? gatewayStatus.state : null
                 });
             } else {
                 this.emitUpdate(trunk.id, {
                     type: 'status',
                     value: 'Down',
                     latency: 'N/A',
+                    calls: 0,
                     error: result.error
                 });
             }
@@ -101,9 +136,135 @@ class SipMonitor extends EventEmitter {
                 type: 'status',
                 value: 'Down',
                 latency: 'N/A',
+                calls: 0,
                 error: error.message
             });
         }
+    }
+
+    async getActiveCalls(trunk, ip) {
+        try {
+            // Query FreeSWITCH ESL for active calls on this gateway/profile
+            const command = trunk.gatewayName
+                ? `api show calls as json where gateway_name = ${trunk.gatewayName}`
+                : `api show calls count`;
+
+            const response = await this.sendESLCommand(ip, trunk.eslPort, trunk.eslPassword, command);
+
+            if (trunk.gatewayName) {
+                // Parse JSON response
+                try {
+                    const data = JSON.parse(response);
+                    return data.row_count || 0;
+                } catch (e) {
+                    console.error(`Failed to parse ESL response for ${trunk.name}:`, e.message);
+                    return 0;
+                }
+            } else {
+                // Parse simple count response
+                const match = response.match(/(\d+) total/);
+                return match ? parseInt(match[1]) : 0;
+            }
+        } catch (error) {
+            console.error(`Failed to get call count for ${trunk.name}:`, error.message);
+            return 0;
+        }
+    }
+
+    async getGatewayStatus(trunk, ip) {
+        try {
+            // Query FreeSWITCH for gateway status
+            const command = `api sofia status gateway ${trunk.gatewayName}`;
+            const response = await this.sendESLCommand(ip, trunk.eslPort, trunk.eslPassword, command);
+
+            // Parse response
+            // Example output:
+            // Gateway twilio_trunk
+            // ================================================================================
+            // Scheme: Digest
+            // Realm: sip.twilio.com
+            // Username: +1234567890
+            // Password: yes
+            // From: <sip:+1234567890@sip.twilio.com>
+            // Contact: <sip:gw+twilio_trunk@192.168.1.1:5060>
+            // Exten: +1234567890
+            // To: sip:+1234567890@sip.twilio.com
+            // Proxy: sip:sip.twilio.com
+            // Context: public
+            // Expires: 600
+            // Freq: 600
+            // Ping: 25
+            // PingFreq: 25
+            // PingState: 0/0/0
+            // State: REGED
+            // Status: UP
+            // CallsIN: 0
+            // CallsOUT: 0
+            // FailedCallsIN: 0
+            // FailedCallsOUT: 0
+
+            const stateMatch = response.match(/State:\s+(\w+)/);
+            const statusMatch = response.match(/Status:\s+(\w+)/);
+            const callsInMatch = response.match(/CallsIN:\s+(\d+)/);
+            const callsOutMatch = response.match(/CallsOUT:\s+(\d+)/);
+
+            if (stateMatch) {
+                return {
+                    state: stateMatch[1],           // REGED, NOREG, FAILED, etc.
+                    status: statusMatch ? statusMatch[1] : 'UNKNOWN',  // UP, DOWN
+                    callsIn: callsInMatch ? parseInt(callsInMatch[1]) : 0,
+                    callsOut: callsOutMatch ? parseInt(callsOutMatch[1]) : 0
+                };
+            }
+
+            return null;
+        } catch (error) {
+            console.error(`Failed to get gateway status for ${trunk.name}:`, error.message);
+            return null;
+        }
+    }
+
+    sendESLCommand(ip, port, password, command) {
+        return new Promise((resolve, reject) => {
+            const socket = new net.Socket();
+            let buffer = '';
+            let authenticated = false;
+
+            socket.setTimeout(this.timeout);
+
+            socket.on('data', (data) => {
+                buffer += data.toString();
+
+                if (!authenticated && buffer.includes('Content-Type: auth/request')) {
+                    // Send authentication
+                    socket.write(`auth ${password}\n\n`);
+                    buffer = '';
+                } else if (!authenticated && buffer.includes('Reply-Text: +OK accepted')) {
+                    authenticated = true;
+                    // Send command
+                    socket.write(`${command}\n\n`);
+                    buffer = '';
+                } else if (authenticated && buffer.includes('\n\n')) {
+                    // Got response
+                    socket.end();
+                    // Extract the body after headers
+                    const parts = buffer.split('\n\n');
+                    resolve(parts[1] || parts[0]);
+                }
+            });
+
+            socket.on('error', (err) => {
+                socket.destroy();
+                reject(err);
+            });
+
+            socket.on('timeout', () => {
+                socket.destroy();
+                reject(new Error('ESL connection timeout'));
+            });
+
+            socket.connect(port, ip);
+        });
     }
 
     sendOptionsRequest(ip, port) {
@@ -138,10 +299,19 @@ class SipMonitor extends EventEmitter {
                     const statusLine = response.split('\r\n')[0];
                     const statusCode = parseInt(statusLine.split(' ')[1]);
 
-                    // SIP 200 OK or other 2xx responses indicate success
-                    if (statusCode >= 200 && statusCode < 300) {
+                    // Any response indicates the server is UP
+                    // 2xx = OK
+                    // 401/403 = Unauthorized (Server is up but requires auth)
+                    // 404 = Not Found (Server is up but endpoint doesn't exist)
+                    // 405 = Method Not Allowed (Server is up but doesn't support OPTIONS)
+                    if ((statusCode >= 200 && statusCode < 300) ||
+                        statusCode === 401 ||
+                        statusCode === 403 ||
+                        statusCode === 404 ||
+                        statusCode === 405) {
                         resolve({ success: true, code: statusCode });
                     } else {
+                        // 5xx/6xx might indicate server issues
                         resolve({ success: false, error: `SIP ${statusCode}` });
                     }
                 }
